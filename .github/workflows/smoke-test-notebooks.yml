@@ -2,24 +2,36 @@ name: Smoke test notebooks
 
 on:
   workflow_dispatch:
-
-permissions:
-  contents: read
+# FIXME
+#  schedule:
+#    - cron: '0 4 * * *'
 
 jobs:
-  smoke-test:
-    runs-on: ubuntu-latest
+  run_all_notebooks:
+    name: Run Notebooks on ${{ matrix.config.name }} with Python ${{ matrix.python.name }}
+    runs-on: ${{ matrix.config.os }}
+    strategy:
+      matrix:
+        config:
+          - { name: ubuntu-x64, os: ubuntu-22.04 }
+          - { name: ubuntu-arm64, os: ubuntu-24.04-arm }
+          - { name: darwin-arm64, os: macos-15 }
+          - { name: windows, os: windows-2022 }
+        python:
+          - { name: cp310, version: '3.10' }
+      fail-fast: false
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: ${{ matrix.config.python.version }}
 
       - name: Install notebook dependencies
         run: python -m pip install -r requirements.txt nbclient nbformat ipykernel
