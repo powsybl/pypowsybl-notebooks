@@ -112,6 +112,12 @@ def main():
                 failed += 1
 
     print(f"Notebook smoke test summary: {passed} passed, {failed} failed out of {len(notebooks)}")
+    github_env = os.environ.get("GITHUB_ENV")
+    if github_env:
+        with open(github_env, "a", encoding="utf-8") as environment_file:
+            environment_file.write(f"NOTEBOOKS_PASSED={passed}\n")
+            environment_file.write(f"NOTEBOOKS_TOTAL={len(notebooks)}\n")
+
     return int(failed > 0)
 
 

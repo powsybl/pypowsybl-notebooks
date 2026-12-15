@@ -20,7 +20,7 @@
 
 ## Launching the notebooks locally
 Prerequisites:
-- Python 3.9+
+- Python 3.10+
 - Jupyter Notebook or Jupyter Lab
 
 Follow these steps:
