@@ -1,6 +1,7 @@
 name: Snapshot CI
 
 on:
+  push:
   workflow_dispatch:
     inputs:
       pypowsybl_run_id:
