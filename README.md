@@ -30,3 +30,17 @@ Follow these steps:
 - Launch jupyter notebook or jupyter lab.
 - Open the desired notebook.
 - Enjoy!
+
+## Nightly smoke test with the pypowsybl snapshot
+The `Snapshot CI` workflow (`.github/workflows/snapshot-ci.yml`) runs every notebook of this repository with the SNAPSHOT build of pypowsybl, every day at 05:00 UTC or on demand (`workflow_dispatch`, with an optional `pypowsybl_run_id` input to test against a specific pypowsybl run).
+Notebooks are executed on Ubuntu (x64 and arm64), macOS (arm64) and Windows with Python 3.10.
+
+The workflow does not rebuild pypowsybl: it downloads the `pypowsybl-wheel-<os>-cp310` artifacts of the `Snapshot CI` workflow of [powsybl/pypowsybl](https://github.com/powsybl/pypowsybl).
+It runs only if the latest run of that workflow on `main` is successful and started less than 24 hours ago.
+Otherwise the run ends green and the reason is written in the run summary, without any Slack message.
+
+A Slack message is sent when at least one platform fails, or when the workflow is started manually.
+
+Secrets:
+- `SLACK_POWSYBL_WEBHOOK_URL`: webhook used for the Slack notification.
+- `PYPOWSYBL_ARTIFACTS_TOKEN` (optional): read-only token for the Actions of `powsybl/pypowsybl`, used to find the run and download the wheels if the default `GITHUB_TOKEN` is refused.

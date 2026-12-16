@@ -1,0 +1,295 @@
+name: Snapshot CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      pypowsybl_run_id:
+        description: 'Optional id of a pypowsybl Snapshot CI run to test against (default: latest run on main)'
+        required: false
+        type: string
+  schedule:
+    - cron: '0 5 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  find_snapshot:
+    name: Find pypowsybl snapshot build
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.find_run.outputs.should_run }}
+      run_id: ${{ steps.find_run.outputs.run_id }}
+      run_url: ${{ steps.find_run.outputs.run_url }}
+      reason: ${{ steps.find_run.outputs.reason }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+
+      # Checkout scripts
+      # The scripts are located in the workflow folder of the repository
+      - name: Checkout scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            .github
+          sparse-checkout-cone-mode: false
+          path: scripts
+
+      # Define scripts path
+      - name: Set up script path
+        run: |
+          SCRIPTS_PATH="${GITHUB_WORKSPACE}/scripts/.github/workflows/scripts"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            SCRIPTS_PATH=$(echo "$SCRIPTS_PATH" | sed 's/\\/\//g')
+          fi
+          printf 'SCRIPTS_PATH=%s\n' "$SCRIPTS_PATH" >> "$GITHUB_ENV"
+
+      # Find pypowsybl snapshot run
+      - name: Find pypowsybl snapshot run
+        id: find_run
+        env:
+          GH_TOKEN: ${{ secrets.PYPOWSYBL_ARTIFACTS_TOKEN || github.token }}
+          PYPOWSYBL_RUN_ID: ${{ inputs.pypowsybl_run_id }}
+        run: |
+          "$SCRIPTS_PATH/find_pypowsybl_snapshot_run.sh" ${PYPOWSYBL_RUN_ID:+"$PYPOWSYBL_RUN_ID"}
+
+      - name: Write decision to the run summary
+        if: always()
+        env:
+          SHOULD_RUN: ${{ steps.find_run.outputs.should_run }}
+          REASON: ${{ steps.find_run.outputs.reason }}
+          RUN_URL: ${{ steps.find_run.outputs.run_url }}
+        run: |
+          {
+            echo "### pypowsybl snapshot build"
+            echo ""
+            if [[ "$SHOULD_RUN" == "true" ]]; then
+              echo "Notebooks are tested against the pypowsybl snapshot wheels."
+            elif [[ "$SHOULD_RUN" == "false" ]]; then
+              echo "Notebooks are **not** tested in this run."
+            else
+              echo "The pypowsybl snapshot build could not be determined, see the step log."
+            fi
+            if [[ -n "$REASON" ]]; then
+              echo ""
+              echo "$REASON"
+            fi
+            if [[ -n "$RUN_URL" ]]; then
+              echo ""
+              echo "pypowsybl run: $RUN_URL"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  run_notebooks:
+    name: Run notebooks on ${{ matrix.config.name }} with ${{ matrix.python.name }}
+    needs: find_snapshot
+    if: needs.find_snapshot.outputs.should_run == 'true'
+    runs-on: ${{ matrix.config.os }}
+    timeout-minutes: 120
+
+    strategy:
+      matrix:
+        config:
+          - { name: ubuntu, os: ubuntu-22.04 }
+          - { name: ubuntu-arm64, os: ubuntu-24.04-arm }
+          - { name: darwin-arm64, os: macos-15 }
+          - { name: windows, os: windows-2022 }
+        python:
+          - { name: cp310, version: '3.10' }
+      fail-fast: false
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+
+      # Setup Python
+      - name: Set up Python ${{ matrix.python.version }}
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python.version }}
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip
+
+      # Checkout notebooks
+      - name: Checkout notebooks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Download pypowsybl snapshot wheel
+      # The wheel is built by the Snapshot CI of powsybl/pypowsybl
+      - name: Download pypowsybl snapshot wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypowsybl-wheel-${{ matrix.config.name }}-${{ matrix.python.name }}
+          path: snapshot-wheel
+          repository: powsybl/pypowsybl
+          run-id: ${{ needs.find_snapshot.outputs.run_id }}
+          github-token: ${{ secrets.PYPOWSYBL_ARTIFACTS_TOKEN || github.token }}
+
+      # Install dependencies
+      # requirements.txt pins the released pypowsybl, which has no wheel for every platform
+      # (e.g. none for Linux arm64). The pin is removed from a temporary copy, and the
+      # snapshot wheel is resolved together with the other pinned dependencies in one pip call.
+      # pypowsybl-jupyter keeps its pin and is satisfied by the snapshot version.
+      - name: Install notebook dependencies and pypowsybl snapshot wheel
+        run: |
+          grep -v '^pypowsybl==' requirements.txt > "$RUNNER_TEMP/requirements-snapshot.txt"
+          python -m pip install -r "$RUNNER_TEMP/requirements-snapshot.txt" snapshot-wheel/*.whl nbclient nbformat ipykernel
+          PYPOWSYBL_VERSION=$(python -c "import importlib.metadata; print(importlib.metadata.version('pypowsybl'))")
+          echo "Installed pypowsybl version: $PYPOWSYBL_VERSION"
+          printf 'PYPOWSYBL_VERSION=%s\n' "$PYPOWSYBL_VERSION" >> "$GITHUB_ENV"
+
+      # Run notebooks
+      # The script writes NOTEBOOKS_PASSED and NOTEBOOKS_TOTAL to GITHUB_ENV
+      - name: Run notebooks
+        run: python .github/workflows/scripts/smoke_test_notebooks.py
+
+      # Store the result of the job
+      # The result line is: os;python;module;status;notebooks passed;notebooks total;pypowsybl version
+      # The counts and the version are empty when the job failed before the notebooks were run
+      - name: Store job result
+        if: always()
+        env:
+          MATRIX_OS: ${{ matrix.config.name }}
+          MATRIX_PYTHON: ${{ matrix.python.name }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          echo "$MATRIX_OS;$MATRIX_PYTHON;notebooks;$JOB_STATUS;${NOTEBOOKS_PASSED:-};${NOTEBOOKS_TOTAL:-};${PYPOWSYBL_VERSION:-}" >> "job_result_$MATRIX_OS-$MATRIX_PYTHON.txt"
+          cat "job_result_$MATRIX_OS-$MATRIX_PYTHON.txt"
+
+      - name: Upload job result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: job-results_${{ matrix.config.name }}-${{ matrix.python.name }}
+          path: job_result_${{ matrix.config.name }}-${{ matrix.python.name }}.txt
+
+  # Slack notification
+  # Nothing is sent when the notebooks were not run (no green and fresh pypowsybl snapshot build)
+  notify_slack:
+    name: Notify Slack
+    needs: [find_snapshot, run_notebooks]
+    runs-on: ubuntu-latest
+    if: always() && needs.find_snapshot.outputs.should_run == 'true'
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download job results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: job-results_*
+          path: job-results
+          merge-multiple: true
+
+      - name: Combine job results
+        run: |
+          shopt -s nullglob
+          touch combined_job_results.txt
+          for file in job-results/job_result_*.txt; do
+            cat "$file" >> combined_job_results.txt
+          done
+
+      - name: Determine workflow status
+        id: workflow_status
+        env:
+          JOB_STATUS: ${{ needs.run_notebooks.result }}
+        run: |
+          if [[ "$JOB_STATUS" == "success" ]]; then
+            printf 'icon=✅\n' >> "$GITHUB_OUTPUT"
+            printf 'status=Successful\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'icon=❌\n' >> "$GITHUB_OUTPUT"
+            printf 'status=Failed\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Format job results
+        id: format_results
+        run: |
+          formatted=""
+          pypowsybl_version=""
+          while IFS=';' read -r os _python _module status passed total version; do
+            [[ -z "$os" ]] && continue
+            if [[ "$status" == "success" ]]; then
+              icon=":white_check_mark:"
+            else
+              icon=":x:"
+            fi
+            if [[ -n "$passed" && -n "$total" ]]; then
+              detail=" ($passed/$total notebooks succeeded)"
+            else
+              detail=" (no notebook count, job status: ${status:-unknown})"
+            fi
+            if [[ -z "$pypowsybl_version" && -n "$version" ]]; then
+              pypowsybl_version="$version"
+            fi
+            formatted+="${icon} Notebooks on *${os}*${detail}"$'\n'
+          done < combined_job_results.txt
+          if [[ -z "$formatted" ]]; then
+            formatted=":x: No job result found"$'\n'
+          fi
+          {
+            printf 'pypowsybl_version=%s\n' "${pypowsybl_version:-unknown}"
+            printf 'formatted_results<<EOF\n'
+            printf '%s\n' "${formatted%$'\n'}"
+            printf 'EOF\n'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Slack payload
+        id: prepare_payload
+        env:
+          WORKFLOW_STATUS: ${{ steps.workflow_status.outputs.status }}
+          WORKFLOW_ICON: ${{ steps.workflow_status.outputs.icon }}
+          PYPOWSYBL_VERSION: ${{ steps.format_results.outputs.pypowsybl_version }}
+          PYPOWSYBL_RUN_URL: ${{ needs.find_snapshot.outputs.run_url }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          FORMATTED_RESULTS: ${{ steps.format_results.outputs.formatted_results }}
+        run: |
+          payload=$(jq -cn \
+            --arg status "$WORKFLOW_STATUS" \
+            --arg icon "$WORKFLOW_ICON" \
+            --arg pypowsybl_version "$PYPOWSYBL_VERSION" \
+            --arg pypowsybl_run_url "$PYPOWSYBL_RUN_URL" \
+            --arg repository "$REPOSITORY" \
+            --arg run_id "$RUN_ID" \
+            --arg results "$FORMATTED_RESULTS" \
+            '{
+              attachments: [{
+                color: (if $status == "Successful" then "#319f4b" else "#f64538" end),
+                blocks: ([{
+                  type: "section",
+                  text: {
+                    type: "mrkdwn",
+                    text: ($icon + " *" + $status + " workflow: Snapshot-CI on <https://github.com/powsybl/pypowsybl-notebooks|pypowsybl-notebooks>*\n\npypowsybl snapshot version used: " + $pypowsybl_version + "\npypowsybl build: <" + $pypowsybl_run_url + "|Snapshot CI run>")
+                  }
+                }, {type: "divider"},
+                {
+                  type: "section",
+                  text: {
+                    type: "mrkdwn",
+                    text: ("*Workflow details:*\n\n" + $results + "\n\n" + (if $status == "Successful" then "" else "@channel - " end) + "See logs on <https://github.com/" + $repository + "/actions/runs/" + $run_id + "|GitHub>")
+                  }
+                }])
+              }]
+            }')
+          printf 'payload=%s\n' "$payload" >> "$GITHUB_OUTPUT"
+
+      - name: Echo payload
+        env:
+          PAYLOAD: ${{ steps.prepare_payload.outputs.payload }}
+        run: |
+          printf 'payload=%s\n' "$PAYLOAD"
+
+      - name: Send Slack Notification
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+#FIXME        if: ${{ steps.workflow_status.outputs.status != 'Successful' || github.event_name == 'workflow_dispatch' }}
+        if: false
+        with:
+          webhook: ${{ secrets.SLACK_POWSYBL_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: ${{ steps.prepare_payload.outputs.payload }}
